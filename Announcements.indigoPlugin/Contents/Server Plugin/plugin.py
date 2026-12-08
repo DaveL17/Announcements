@@ -96,6 +96,8 @@ class Plugin(indigo.PluginBase):
         self.announcements_file   = ""
         # Guards the announcements file against lost updates between the concurrent refresh thread and UI callbacks.
         self._announcements_lock  = threading.RLock()
+        # Device ids the plugin disabled when their config dialog opened, to be re-enabled when it closes.
+        self._disabled_for_edit: set[int] = set()
         self.debug_level          = int(self.pluginPrefs.get('showDebugLevel', "30"))
         self.pluginIsInitializing = True
         self.pluginIsShuttingDown = False
@@ -130,6 +132,16 @@ class Plugin(indigo.PluginBase):
             type_id (str): The device type identifier.
             dev_id (int): The device ID.
         """
+        # Re-enable the device if get_device_config_ui_values disabled it, whether the dialog was saved or cancelled.
+        # This must happen before the forced refresh below, which skips disabled devices.
+        if dev_id in self._disabled_for_edit:
+            self._disabled_for_edit.discard(dev_id)
+            try:
+                indigo.device.enable(dev_id, value=True)
+            except Exception:
+                self.logger.warning("Unable to re-enable device %s after editing; enable it manually.", dev_id)
+                self.logger.debug("Error: ", exc_info=True)
+
         if not user_cancelled:
             self.announcement_update_states(force=True)
             self.logger.debug("closed_device_config_ui()")
@@ -200,27 +212,29 @@ class Plugin(indigo.PluginBase):
         dev.updateStateOnServer('onOffState', value=False, uiValue=" ")
 
     # =============================================================================
-    @staticmethod
-    def get_device_config_ui_values(values_dict: indigo.Dict=None, type_id: str="", dev_id: int=0) -> indigo.Dict:  # noqa
+    def get_device_config_ui_values(self, values_dict: indigo.Dict=None, type_id: str="", dev_id: int=0) -> tuple:  # noqa
         """Standard Indigo method called when device config menu is opened.
 
         Args:
             values_dict (indigo.Dict): The dialog's current values.
             type_id (str): The device type identifier.
-            dev_id (int): The device ID.
+            dev_id (int): The device ID (0 for a device that is being created).
 
         Returns:
-            indigo.Dict: The updated values dict.
+            tuple[indigo.Dict, indigo.Dict]: The updated values dict and an empty errors dict.
         """
-        # Set the device to disabled while it's being edited.
-        indigo.device.enable(dev_id, value=False)
+        # Disable an existing, enabled device while it's being edited; closed_device_config_ui re-enables it. A new
+        # device has no id yet (dev_id 0), and indigo.device.enable(0) raises ElementNotFoundError.
+        if dev_id and dev_id in indigo.devices and indigo.devices[dev_id].enabled:
+            indigo.device.enable(dev_id, value=False)
+            self._disabled_for_edit.add(dev_id)
 
         # Ensure that the dialog opens with fresh fields.
         if type_id == 'announcementsDevice':
             for key in ANNOUNCEMENT_DIALOG_OPEN_FIELDS:
                 values_dict[key] = ''
 
-        return values_dict
+        return values_dict, indigo.Dict()
 
     # =============================================================================
     def get_device_state_list(self, dev: indigo.Device=None) -> list:  # noqa
@@ -865,21 +879,33 @@ class Plugin(indigo.PluginBase):
             )
             return
 
+        # Tell "the source is gone" apart from "the source has no such state", so the warning says which to fix.
         try:
             if item_source in indigo.devices:
-                announcement = f"{indigo.devices[item_source].states[item_to_speak]}"
-                indigo.server.speak(announcement, waitUntilDone=False)
-            else:
+                dev = indigo.devices[item_source]
+                if item_to_speak not in dev.states:
+                    self.logger.warning(
+                        "Device \"%s\" has no announcement \"%s\" (it may have been renamed or deleted); nothing "
+                        "spoken. Reconfigure the Action.", dev.name, item_to_speak
+                    )
+                    return
+                announcement = f"{dev.states[item_to_speak]}"
+            elif item_source in indigo.variables:
                 announcement = indigo.variables[item_source].value
-                indigo.server.speak(announcement, waitUntilDone=False)
-
-        except ValueError:
-            self.logger.warning("Unable to speak %s value.", item_to_speak)
-            self.logger.debug("Error: ", exc_info=True)
-
+            else:
+                self.logger.warning(
+                    "The source (ID %s) for the Speak Announcement action no longer exists; nothing spoken. "
+                    "Reconfigure the Action.", item_source
+                )
+                return
         except KeyError:
-            self.logger.warning("No announcements to speak for this device %s", item_to_speak)
-            self.logger.debug("Error: ", exc_info=True)
+            # Deleted between the membership check and the lookup.
+            self.logger.warning(
+                "The source (ID %s) for the Speak Announcement action no longer exists; nothing spoken.", item_source
+            )
+            return
+
+        indigo.server.speak(announcement, waitUntilDone=False)
 
     # =============================================================================
     def __update_salutations_device__(self, dev: indigo.Device) -> None:
@@ -928,8 +954,11 @@ class Plugin(indigo.PluginBase):
             self.logger.debug("Updating outro to: %s", outro_value)
             states_list.append({'key': 'outro', 'value': outro_value})
 
-        states_list.append({'key': 'onOffState', 'value': True, 'uiValue': " "})
-        dev.updateStatesOnServer(states_list)
+        # Every write moves lastSuccessfulComm (and clears any error state), so only write when something changed.
+        if dev.states.get('onOffState') is not True:
+            states_list.append({'key': 'onOffState', 'value': True, 'uiValue': " "})
+        if states_list:
+            dev.updateStatesOnServer(states_list)
 
     # =============================================================================
     def __process_announcement__(self, text: str) -> str:
@@ -960,41 +989,47 @@ class Plugin(indigo.PluginBase):
 
         # Look at each plugin device and construct a placeholder if not already present. This is a placeholder and
         # doesn't actually write the key back to the file.
-        try:
-            if dev.id not in announcements:
-                announcements[dev.id] = {}
+        if dev.id not in announcements:
+            announcements[dev.id] = {}
 
-            for key in announcements[dev.id]:
-                state_name = announcements[dev.id][key]['Name'].replace(' ', '_')
+        # Each entry is handled on its own: a malformed entry is skipped with a warning, and the others are still
+        # refreshed and written. nextRefresh is only advanced for an entry whose new value is written below.
+        for key, entry in announcements[dev.id].items():
+            try:
+                state_name = entry['Name'].replace(' ', '_')
                 try:
-                    refresh_time = announcements[dev.id][key].get('nextRefresh', '1970-01-01 00:00:00')
-                    update_time  = parser.parse(refresh_time)
-
-                except ValueError:
-                    self.logger.warning("Error coercing announcement update time.")
+                    update_time = parser.parse(entry.get('nextRefresh', '1970-01-01 00:00:00'))
+                except (ValueError, OverflowError):
+                    self.logger.warning(
+                        "Announcement \"%s\" on device \"%s\" has an unreadable next refresh time; refreshing it now.",
+                        entry['Name'], dev.name
+                    )
                     self.logger.debug("Error: ", exc_info=True)
                     update_time = now - dt.timedelta(minutes=1)
 
                 # If it's time for an announcement to be refreshed (or a force refresh was requested).
                 if now >= update_time or force:
-                    result = self.__process_announcement__(announcements[dev.id][key]['Announcement'])
+                    next_update = now + dt.timedelta(minutes=float(entry['Refresh']))
+                    result      = self.__process_announcement__(entry['Announcement'])
                     states_list.append({'key': state_name, 'value': result})
 
                     # Always advance nextRefresh so a forced update doesn't re-fire every cycle.
-                    next_update = now + dt.timedelta(minutes=float(announcements[dev.id][key]['Refresh']))
-                    announcements[dev.id][key]['nextRefresh'] = next_update.strftime('%Y-%m-%d %H:%M:%S')
-                    self.logger.debug("%s updated.", announcements[dev.id][key]['Name'])
+                    entry['nextRefresh'] = next_update.strftime('%Y-%m-%d %H:%M:%S')
+                    self.logger.debug("%s updated.", entry['Name'])
 
-            if states_list:
+            except (KeyError, ValueError, TypeError, AttributeError):
+                self.logger.warning(
+                    "Malformed announcement entry (ID %s) on device \"%s\"; skipping it.", key, dev.name
+                )
+                self.logger.debug("Error: ", exc_info=True)
+
+        if states_list:
+            # Every write moves lastSuccessfulComm, so onOffState is only included when it needs to change.
+            if dev.states.get('onOffState') is not True:
                 states_list.append({'key': 'onOffState', 'value': True, 'uiValue': " "})
-                dev.updateStatesOnServer(states_list)
+            dev.updateStatesOnServer(states_list)
 
-            return announcements
-
-        except KeyError:
-            self.logger.warning("Malformed announcement entry for device %s; skipping update.", dev.id)
-            self.logger.debug("Error: ", exc_info=True)
-            return announcements
+        return announcements
 
     # =============================================================================
     def announcement_update_states(self, force: bool = False) -> None:

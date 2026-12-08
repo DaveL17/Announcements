@@ -12,6 +12,18 @@
 - Fixes a traceback when `None` is selected as the device in the Refresh Announcement or Speak Announcement action
   dialog. Saving either action without a device and announcement selected is now refused with a field error, and
   an existing action saved that way logs a warning when run instead of raising.
+- Fixes one malformed announcement entry stopping the rest of its device's announcements from refreshing, and
+  an unparseable `Refresh` or `nextRefresh` value escaping the refresh thread. Each entry is now handled on its own
+  and skipped with a warning naming the device.
+- Stops writing `onOffState` on every refresh pass when nothing changed. Every write moves the device's
+  `lastSuccessfulComm`; the Salutations device was written every 15 seconds.
+- The Speak Announcement action now says whether its source device/variable no longer exists or the device no
+  longer has the chosen announcement, instead of one generic message.
+- Fixes an error when opening the config dialog for a new device: the plugin tried to disable a device that
+  doesn't exist yet. A device disabled while its dialog is open is now re-enabled by the plugin on Save or
+  Cancel, and `get_device_config_ui_values` returns a `(values, errors)` tuple as documented.
+- Adds a strict fake device for unit tests that rejects undeclared state keys and uses the real
+  `updateStateOnServer` signature.
 - Removes pip artifacts (including a pip success marker) from `Contents/Packages` and ignores that folder in Git.
 
 ### v2025.2.9 [released]

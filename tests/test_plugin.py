@@ -847,3 +847,195 @@ class TestActionNoneSelection(APIBase):
         action.props = {'announcementDeviceToRefresh': 'None', 'announcementToSpeak': 'None'}
         plugin.Plugin.announcement_speak_action(mock_self, action)
         mock_self.logger.warning.assert_called_once()
+
+
+class StrictFakeDevice:
+    """A device fake that fails where Indigo fails.
+
+    `updateStateOnServer` copies the real signature (read from a 2026.1 server), and both write methods raise on a
+    state key the device doesn't declare, instead of accepting anything the way MagicMock does.
+    """
+
+    def __init__(self, dev_id: int, name: str, declared_states: dict, plugin_props: dict = None, enabled: bool = True):
+        self.id = dev_id
+        self.name = name
+        self.enabled = enabled
+        self.states = dict(declared_states)
+        self.pluginProps = dict(plugin_props or {})
+        self.writes = []  # one list of state dicts per write call
+
+    def _check(self, key: str) -> None:
+        if key not in self.states:
+            raise KeyError(f"state key {key} not defined")
+
+    def updateStateOnServer(self, key, value, decimalPlaces=-1, triggerEvents=True, clearErrorState=True,  # noqa
+                            uiValue=None):
+        self._check(key)
+        self.states[key] = value
+        self.writes.append([{'key': key, 'value': value}])
+
+    def updateStatesOnServer(self, states_list: list):  # noqa
+        for item in states_list:
+            self._check(item['key'])
+        for item in states_list:
+            self.states[item['key']] = item['value']
+        self.writes.append(list(states_list))
+
+
+class TestUpdateAnnouncementsDevice(APIBase):
+    """__update_announcements_device__ handles each entry on its own and skips needless onOffState writes."""
+
+    __test__ = True
+
+    def setUp(self):
+        self.mock_self = MagicMock()
+        self.mock_self.__process_announcement__ = MagicMock(side_effect=lambda text: f"processed {text}")
+        self.dev = StrictFakeDevice(1, "Device 1", {'onOffState': True, 'Good': '', 'Bad': ''})
+
+    def test_malformed_entry_does_not_drop_others(self):
+        """A bad Refresh value skips that entry only; the good entry is written and its nextRefresh advanced."""
+        announcements = {1: {
+            10: {'Name': 'Bad', 'Announcement': 'b', 'Refresh': 'soon', 'nextRefresh': '2000-01-01 00:00:00'},
+            11: {'Name': 'Good', 'Announcement': 'g', 'Refresh': '5', 'nextRefresh': '2000-01-01 00:00:00'},
+        }}
+        result = plugin.Plugin.__update_announcements_device__(self.mock_self, self.dev, announcements)
+        self.assertEqual(self.dev.states['Good'], 'processed g')
+        self.assertEqual(self.dev.states['Bad'], '')
+        self.assertNotEqual(result[1][11]['nextRefresh'], '2000-01-01 00:00:00')
+        self.assertEqual(result[1][10]['nextRefresh'], '2000-01-01 00:00:00')
+        self.mock_self.logger.warning.assert_called_once()
+
+    def test_entry_missing_keys_is_skipped(self):
+        """An entry with no Name is skipped with a warning instead of aborting the device."""
+        announcements = {1: {
+            10: {'Announcement': 'x'},
+            11: {'Name': 'Good', 'Announcement': 'g', 'Refresh': '5', 'nextRefresh': '2000-01-01 00:00:00'},
+        }}
+        plugin.Plugin.__update_announcements_device__(self.mock_self, self.dev, announcements)
+        self.assertEqual(self.dev.states['Good'], 'processed g')
+        self.mock_self.logger.warning.assert_called_once()
+
+    def test_on_off_state_not_rewritten_when_already_true(self):
+        """onOffState is left out of the write when it is already True."""
+        announcements = {1: {
+            11: {'Name': 'Good', 'Announcement': 'g', 'Refresh': '5', 'nextRefresh': '2000-01-01 00:00:00'},
+        }}
+        plugin.Plugin.__update_announcements_device__(self.mock_self, self.dev, announcements)
+        self.assertEqual([[s['key'] for s in w] for w in self.dev.writes], [['Good']])
+
+    def test_nothing_due_means_no_write(self):
+        """When no announcement is due, the device is not written to at all."""
+        announcements = {1: {
+            11: {'Name': 'Good', 'Announcement': 'g', 'Refresh': '5', 'nextRefresh': '2999-01-01 00:00:00'},
+        }}
+        plugin.Plugin.__update_announcements_device__(self.mock_self, self.dev, announcements)
+        self.assertEqual(self.dev.writes, [])
+
+
+class TestUpdateSalutationsDevice(APIBase):
+    """__update_salutations_device__ writes only when a value changes."""
+
+    __test__ = True
+
+    def test_second_pass_with_no_change_does_not_write(self):
+        """The first pass writes intro/outro; an identical second pass writes nothing."""
+        mock_self = MagicMock()
+        props = {'morningStart': '0', 'afternoonStart': '1', 'eveningStart': '2', 'nightStart': '3'}
+        dev = StrictFakeDevice(2, "Salutations", {'onOffState': True, 'intro': '', 'outro': ''}, props)
+        plugin.Plugin.__update_salutations_device__(mock_self, dev)
+        self.assertEqual(len(dev.writes), 1)
+        self.assertNotIn('onOffState', [s['key'] for s in dev.writes[0]])
+        plugin.Plugin.__update_salutations_device__(mock_self, dev)
+        self.assertEqual(len(dev.writes), 1)
+
+    def test_on_off_state_written_when_false(self):
+        """onOffState is written when it is not already True, even if intro/outro are unchanged."""
+        mock_self = MagicMock()
+        props = {'morningStart': '0', 'afternoonStart': '1', 'eveningStart': '2', 'nightStart': '3'}
+        dev = StrictFakeDevice(2, "Salutations", {'onOffState': True, 'intro': '', 'outro': ''}, props)
+        plugin.Plugin.__update_salutations_device__(mock_self, dev)
+        dev.states['onOffState'] = False
+        plugin.Plugin.__update_salutations_device__(mock_self, dev)
+        self.assertEqual([s['key'] for s in dev.writes[-1]], ['onOffState'])
+
+
+class TestSpeakActionSources(APIBase):
+    """announcement_speak_action tells a missing source apart from a missing state."""
+
+    __test__ = True
+
+    def _run(self, devices: dict, variables: dict, props: dict) -> tuple:
+        mock_self = MagicMock()
+        action = MagicMock()
+        action.props = props
+        indigo_mod = sys.modules['indigo']
+        speak = MagicMock()
+        with patch.object(indigo_mod, 'devices', devices, create=True), \
+                patch.object(indigo_mod, 'variables', variables, create=True), \
+                patch.object(indigo_mod.server, 'speak', speak):
+            plugin.Plugin.announcement_speak_action(mock_self, action)
+        return mock_self, speak
+
+    def test_missing_state_warns_and_does_not_speak(self):
+        """A device that lacks the chosen state gives a warning naming the announcement, and nothing is spoken."""
+        dev = StrictFakeDevice(5, "Device 5", {'onOffState': True, 'Dave': 'hi'})
+        mock_self, speak = self._run({5: dev}, {}, {'announcementDeviceToRefresh': '5', 'announcementToSpeak': 'Gone'})
+        speak.assert_not_called()
+        self.assertIn('has no announcement', mock_self.logger.warning.call_args[0][0])
+
+    def test_deleted_source_warns_and_does_not_speak(self):
+        """A source id that no longer exists gives a 'no longer exists' warning, and nothing is spoken."""
+        mock_self, speak = self._run({}, {}, {'announcementDeviceToRefresh': '5', 'announcementToSpeak': 'Dave'})
+        speak.assert_not_called()
+        self.assertIn('no longer exists', mock_self.logger.warning.call_args[0][0])
+
+    def test_valid_state_is_spoken(self):
+        """A valid device state is spoken."""
+        dev = StrictFakeDevice(5, "Device 5", {'onOffState': True, 'Dave': 'hi'})
+        mock_self, speak = self._run({5: dev}, {}, {'announcementDeviceToRefresh': '5', 'announcementToSpeak': 'Dave'})
+        speak.assert_called_once_with('hi', waitUntilDone=False)
+        mock_self.logger.warning.assert_not_called()
+
+
+class TestDeviceDialogEnableState(APIBase):
+    """The device is disabled while its dialog is open and re-enabled when it closes."""
+
+    __test__ = True
+
+    def setUp(self):
+        self.mock_self = MagicMock()
+        self.mock_self._disabled_for_edit = set()
+        self.indigo_mod = sys.modules['indigo']
+        self.enable = MagicMock()
+
+    def _open(self, devices: dict, dev_id: int) -> tuple:
+        with patch.object(self.indigo_mod, 'devices', devices, create=True), \
+                patch.object(self.indigo_mod.device, 'enable', self.enable), \
+                patch.object(self.indigo_mod, 'Dict', dict):
+            return plugin.Plugin.get_device_config_ui_values(self.mock_self, {}, 'announcementsDevice', dev_id)
+
+    def test_new_device_is_not_disabled(self):
+        """A new device (id 0) is not passed to indigo.device.enable, which raises for id 0."""
+        result = self._open({}, 0)
+        self.enable.assert_not_called()
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 2)
+
+    def test_existing_device_disabled_then_reenabled_on_cancel(self):
+        """An enabled device is disabled on open and re-enabled on Cancel."""
+        dev = StrictFakeDevice(7, "Device 7", {'onOffState': True})
+        self._open({7: dev}, 7)
+        self.enable.assert_called_once_with(7, value=False)
+        self.assertIn(7, self.mock_self._disabled_for_edit)
+        with patch.object(self.indigo_mod.device, 'enable', self.enable):
+            plugin.Plugin.closed_device_config_ui(self.mock_self, {}, True, 'announcementsDevice', 7)
+        self.enable.assert_called_with(7, value=True)
+        self.assertNotIn(7, self.mock_self._disabled_for_edit)
+
+    def test_device_already_disabled_is_left_alone(self):
+        """A device the user had disabled is not touched on open, so it is not re-enabled on close."""
+        dev = StrictFakeDevice(7, "Device 7", {'onOffState': True}, enabled=False)
+        self._open({7: dev}, 7)
+        with patch.object(self.indigo_mod.device, 'enable', self.enable):
+            plugin.Plugin.closed_device_config_ui(self.mock_self, {}, True, 'announcementsDevice', 7)
+        self.enable.assert_not_called()
