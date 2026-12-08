@@ -1,3 +1,19 @@
+### v2025.2.10
+- Fixes announcement states leaking between Announcements devices and accumulating duplicates:
+  `get_device_state_list` appended to Indigo's cached state list for the device type instead of a copy.
+- Fixes announcement names that Indigo can't use as state ids (e.g., containing an apostrophe, hyphen, period or
+  non-ASCII letter) being accepted on save. Names must now start with a letter and contain only letters, numbers,
+  spaces and underscores. Existing announcements with such names are skipped from the state list with a warning
+  instead of breaking the device's whole state list.
+- Fixes `device_start_comm` failing to start a device when its state list refresh raises; the failure is now logged
+  and the device still starts.
+- Fixes the Refresh Announcement action logging success when the configured announcement no longer exists; it now
+  logs a warning and does not rewrite the announcements file.
+- Fixes a traceback when `None` is selected as the device in the Refresh Announcement or Speak Announcement action
+  dialog. Saving either action without a device and announcement selected is now refused with a field error, and
+  an existing action saved that way logs a warning when run instead of raising.
+- Removes pip artifacts (including a pip success marker) from `Contents/Packages` and ignores that folder in Git.
+
 ### v2025.2.9 [released]
 - Fixes lost updates to the announcements JSON file: wraps every read-modify-write sequence (save, delete,
   duplicate, manual refresh, background refresh thread, startup) in a shared lock so concurrent access no
@@ -243,7 +259,8 @@
 - Fixes pydevd import error.
 
 ### v0.3.3
-- Moves the Refresh Announcements Action item to the devices actions list. (Select Action Group → Device Actions → Announcements Controls)
+- Moves the Refresh Announcements Action item to the devices actions list. (Select Action Group → Device Actions →
+  Announcements Controls)
 - Improves time banding for salutation selection.
 - Adds remote debugging.
 

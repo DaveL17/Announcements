@@ -19,7 +19,6 @@ import logging
 import os
 import re
 import shutil
-import string
 import threading
 
 # Third-party modules
@@ -40,7 +39,7 @@ __copyright__ = Dave.__copyright__
 __license__   = Dave.__license__
 __build__     = Dave.__build__
 __title__     = 'Announcements Plugin for Indigo Home Control'
-__version__   = '2025.2.9'
+__version__   = '2025.2.10'
 
 
 # =============================================================================
@@ -57,6 +56,24 @@ def _validate_format_spec(spec: str, allowlist: str) -> None:
     for char in spec:
         if char not in allowlist:
             raise ValueError
+
+
+# =============================================================================
+def _is_valid_announcement_name(name: str) -> bool:
+    """Return True if an announcement name can be turned into a legal Indigo state id.
+
+    The state id is the name with spaces replaced by underscores, so the name must start with an ASCII letter, contain
+    only ASCII letters, digits, spaces and underscores, and must not start with 'xml' (any case). Anything else (an
+    apostrophe, hyphen, period or non-ASCII letter, for example) makes Indigo reject the device's state list with
+    `LowLevelBadParameterError`.
+
+    Args:
+        name (str): The announcement name.
+
+    Returns:
+        bool: True if the name is usable as a state id.
+    """
+    return bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9 _]*', name)) and not name.lower().startswith('xml')
 
 
 # =============================================================================
@@ -153,14 +170,23 @@ class Plugin(indigo.PluginBase):
         return values_dict
 
     # =============================================================================
-    @staticmethod
-    def device_start_comm(dev: indigo.Device) -> None:  # noqa
+    def device_start_comm(self, dev: indigo.Device) -> None:  # noqa
         """Standard Indigo method called when device comm is enabled.
+
+        A failure to refresh the state list is logged rather than raised, so the device still starts and one bad
+        device cannot stop the others.
 
         Args:
             dev (indigo.Device): The Indigo device object.
         """
-        dev.stateListOrDisplayStateIdChanged()
+        try:
+            dev.stateListOrDisplayStateIdChanged()
+        except Exception:
+            self.logger.error(
+                "Unable to refresh the state list for device \"%s\". An announcement name may not be usable as a "
+                "state id; rename it to use only letters, numbers and spaces.", dev.name
+            )
+            self.logger.debug("Error: ", exc_info=True)
         dev.updateStateOnServer('onOffState', value=True, uiValue=" ")
 
     # =============================================================================
@@ -211,7 +237,10 @@ class Plugin(indigo.PluginBase):
         if dev.deviceTypeId not in self.devicesTypeDict:
             return []
 
-        default_states_list = self.devicesTypeDict[dev.deviceTypeId]['States']
+        # Copy the list: devicesTypeDict holds Indigo's cached list for the device type, and appending to it directly
+        # would leak this device's announcement states into every other device of the type, and add duplicates on
+        # every call.
+        default_states_list = list(self.devicesTypeDict[dev.deviceTypeId]['States'])
 
         # Open the announcements file and load the contents
         local_vars['announcements'] = self.__announcement_file_read__()
@@ -226,8 +255,15 @@ class Plugin(indigo.PluginBase):
             announcement_list = []
 
         # Iterate through the list of tuples and save each announcement name as a device key. Keys (state id's) can't
-        # contain Unicode.
+        # contain Unicode or punctuation. A name saved before validation was tightened is skipped (with a warning)
+        # rather than added, because one illegal state id makes Indigo reject the device's whole state list.
         for thing in announcement_list:
+            if not _is_valid_announcement_name(thing[1]):
+                self.logger.warning(
+                    "Announcement \"%s\" on device \"%s\" has a name that can't be used as a state id, so it has no "
+                    "state. Rename it to use only letters, numbers and spaces.", thing[1], dev.name
+                )
+                continue
             thing_name         = thing[1].replace(' ', '_')
             announcement_state = self.getDeviceStateDictForStringType(thing_name, thing_name, thing_name)
             default_states_list.append(announcement_state)
@@ -322,6 +358,42 @@ class Plugin(indigo.PluginBase):
 
         self.announcement_update_states()
         return (True, values_dict)
+
+    # =============================================================================
+    @staticmethod
+    def validate_action_config_ui(values_dict: indigo.Dict=None, type_id: str="", dev_id: int=0) -> tuple:  # noqa
+        """Standard Indigo method called before an action config dialog is closed.
+
+        The Refresh Announcement and Speak Announcement actions both need a device and an item; 'None' is offered in
+        the menus but can't be acted on, so it is refused on Save.
+
+        Args:
+            values_dict (indigo.Dict): The dialog's current values.
+            type_id (str): The action type identifier.
+            dev_id (int): The device ID.
+
+        Returns:
+            tuple[bool, indigo.Dict] or tuple[bool, indigo.Dict, indigo.Dict]: Validation result, the values dict
+            and, on failure, the errors dict.
+        """
+        item_fields = {'refreshAnnouncementData': 'announcementToRefresh', 'announcement_speak': 'announcementToSpeak'}
+        if type_id not in item_fields:
+            return True, values_dict
+
+        error_msg_dict = indigo.Dict()
+        if values_dict.get('announcementDeviceToRefresh', 'None') in ('', 'None'):
+            error_msg_dict['announcementDeviceToRefresh'] = "Please select a device."
+        if values_dict.get(item_fields[type_id], 'None') in ('', 'None'):
+            error_msg_dict[item_fields[type_id]] = "Please select an announcement."
+
+        if len(error_msg_dict) > 0:
+            error_msg_dict['showAlertText'] = (
+                "Configuration Errors\n\nThere are one or more settings that need to be corrected. Fields requiring "
+                "attention will be highlighted."
+            )
+            return False, values_dict, error_msg_dict
+
+        return True, values_dict
 
     # =============================================================================
     # ============================== Plugin Methods ===============================
@@ -542,9 +614,26 @@ class Plugin(indigo.PluginBase):
         Args:
             plugin_action (indigo.actionGroup): The Indigo action group object.
         """
-        announcement_name = plugin_action.props['announcementToRefresh']
-        device_id         = int(plugin_action.props['announcementDeviceToRefresh'])
-        dev               = indigo.devices[device_id]
+        announcement_name = plugin_action.props.get('announcementToRefresh', 'None')
+        try:
+            device_id = int(plugin_action.props.get('announcementDeviceToRefresh', 'None'))
+        except ValueError:
+            device_id = None
+        if device_id is None or announcement_name in ('', 'None'):
+            self.logger.warning(
+                "The Refresh Announcement action has no device or announcement selected; nothing refreshed. "
+                "Reconfigure the Action."
+            )
+            return
+
+        try:
+            dev = indigo.devices[device_id]
+        except KeyError:
+            self.logger.warning(
+                "The device (ID %s) for the Refresh Announcement action no longer exists; nothing refreshed. "
+                "Reconfigure the Action.", device_id
+            )
+            return
 
         with self._announcements_lock:
             # Open the announcements file and load the contents
@@ -563,6 +652,13 @@ class Plugin(indigo.PluginBase):
                     next_update        = dt.datetime.now() + dt.timedelta(minutes=float(entry['Refresh']))
                     entry['nextRefresh'] = next_update.strftime('%Y-%m-%d %H:%M:%S')
                     break
+            else:
+                # No announcement matched (e.g., it was renamed or deleted after the Action was configured).
+                self.logger.warning(
+                    "Announcement \"%s\" not found on device \"%s\"; nothing refreshed. Reconfigure the Action.",
+                    announcement_name, dev.name
+                )
+                return
 
             self.__announcement_file_write__(announcements)
 
@@ -601,15 +697,14 @@ class Plugin(indigo.PluginBase):
             # Strip leading and trailing whitespace if there is any.
             values_dict['announcementName'] = values_dict['announcementName'].strip()
 
-            # Announcement Name
-            if values_dict['announcementName'] in ('', 'REQUIRED',) \
-                    or values_dict['announcementName'][0].isdigit() \
-                    or values_dict['announcementName'][0] in set(string.punctuation) \
-                    or values_dict['announcementName'][0:3].lower() == 'xml':
+            # Announcement Name. The name becomes a device state id, so it must be one Indigo accepts.
+            if values_dict['announcementName'] in ('', 'REQUIRED',):
                 values_dict['announcementName']    = 'REQUIRED'
+                error_msg_dict['announcementName'] = "An announcement name is required."
+            elif not _is_valid_announcement_name(values_dict['announcementName']):
                 error_msg_dict['announcementName'] = (
-                    "An announcement name is required. It cannot start with a number, a form of punctuation or the "
-                    "letters 'xml'."
+                    "An announcement name must start with a letter, may contain only letters (A-Z), numbers, spaces "
+                    "and underscores, and cannot start with the letters 'xml'."
                 )
             elif values_dict['editFlag'] and values_dict['announcementName'] in announcement_name_list:
                 error_msg_dict['announcementName'] = "An announcement with this name already exists."
@@ -759,8 +854,16 @@ class Plugin(indigo.PluginBase):
         Args:
             plugin_action (indigo.actionGroup): The Indigo action group object.
         """
-        item_source   = int(plugin_action.props['announcementDeviceToRefresh'])
-        item_to_speak = plugin_action.props['announcementToSpeak']
+        item_to_speak = plugin_action.props.get('announcementToSpeak', 'None')
+        try:
+            item_source = int(plugin_action.props.get('announcementDeviceToRefresh', 'None'))
+        except ValueError:
+            item_source = None
+        if item_source is None or item_to_speak in ('', 'None'):
+            self.logger.warning(
+                "The Speak Announcement action has no source or item selected; nothing spoken. Reconfigure the Action."
+            )
+            return
 
         try:
             if item_source in indigo.devices:
@@ -1114,7 +1217,8 @@ class Plugin(indigo.PluginBase):
             else:
                 result = [('value', 'Value')]
 
-        except KeyError:
+        # KeyError: no device chosen yet. ValueError: the device menu is set to 'None'.
+        except (KeyError, ValueError):
             result = [('None', 'None')]
 
         return result

@@ -709,3 +709,141 @@ class TestGeneratorList(APIBase):
         result = plugin.Plugin.generator_list(self.mock_self, target_id=100)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0][1], 'OnlyOne')
+
+
+class TestAnnouncementNameValidation(APIBase):
+    """Unit tests for _is_valid_announcement_name (names become device state ids)."""
+
+    __test__ = True
+
+    def test_valid_names_pass(self):
+        """Letters, digits, spaces and underscores after a leading letter are accepted."""
+        for name in ('Morning', 'Good Morning', 'Report 2', 'Already_Underscored'):
+            with self.subTest(name=name):
+                self.assertTrue(plugin._is_valid_announcement_name(name))
+
+    def test_invalid_names_fail(self):
+        """Names that would make an illegal state id are rejected."""
+        for name in ("Dave's Update", 'Temp-Outside', 'Report 5.30', 'Café', '1st', '_hidden', 'XMLThing', ''):
+            with self.subTest(name=name):
+                self.assertFalse(plugin._is_valid_announcement_name(name))
+
+    def test_save_rejects_name_with_apostrophe(self):
+        """__announcement_save__ returns an error for a name with an apostrophe and does not write the file."""
+        mock_self = MagicMock()
+        mock_self.__announcement_file_read__ = MagicMock(return_value={1: {}})
+        mock_self.__announcement_file_write__ = MagicMock()
+        values_dict = {
+            'announcementName':    "Dave's Update",
+            'announcementText':    'Some text',
+            'announcementRefresh': '15',
+            'editFlag':            False,
+        }
+        with patch.object(sys.modules['indigo'], 'Dict', dict):
+            _, errors = plugin.Plugin.__announcement_save__(mock_self, values_dict, '', 1)
+        self.assertIn('announcementName', errors)
+        mock_self.__announcement_file_write__.assert_not_called()
+
+
+class TestGetDeviceStateList(APIBase):
+    """Unit tests for get_device_state_list."""
+
+    __test__ = True
+
+    def setUp(self):
+        """Build a mock plugin whose cached device-type state list must not be mutated."""
+        self.cached_states = [{'Key': 'onOffState'}]
+        self.mock_self = MagicMock()
+        self.mock_self.devicesTypeDict = {'announcementsDevice': {'States': self.cached_states}}
+        self.mock_self.getDeviceStateDictForStringType = lambda key, trigger, ctrl: {'Key': key}
+
+    def _dev(self, dev_id: int) -> MagicMock:
+        dev = MagicMock()
+        dev.id = dev_id
+        dev.name = f"Device {dev_id}"
+        dev.deviceTypeId = 'announcementsDevice'
+        return dev
+
+    def test_cached_list_not_mutated_and_states_do_not_leak(self):
+        """Each device gets only its own states, and repeated calls do not accumulate duplicates."""
+        self.mock_self.__announcement_file_read__ = MagicMock(return_value={
+            1: {10: {'Name': 'Good Morning'}},
+            2: {20: {'Name': 'Weather'}},
+        })
+        plugin.Plugin.get_device_state_list(self.mock_self, self._dev(1))
+        plugin.Plugin.get_device_state_list(self.mock_self, self._dev(1))
+        result = plugin.Plugin.get_device_state_list(self.mock_self, self._dev(2))
+        self.assertEqual(self.cached_states, [{'Key': 'onOffState'}])
+        self.assertEqual([s['Key'] for s in result], ['onOffState', 'Weather'])
+
+    def test_invalid_name_skipped_with_warning(self):
+        """An announcement saved with an unusable name is left out of the state list and a warning is logged."""
+        self.mock_self.__announcement_file_read__ = MagicMock(return_value={
+            1: {10: {'Name': "Dave's Update"}, 11: {'Name': 'Good Morning'}},
+        })
+        result = plugin.Plugin.get_device_state_list(self.mock_self, self._dev(1))
+        self.assertEqual([s['Key'] for s in result], ['onOffState', 'Good_Morning'])
+        self.mock_self.logger.warning.assert_called_once()
+
+
+class TestActionNoneSelection(APIBase):
+    """Selecting 'None' in an action's device menu must not raise, and must be refused on Save."""
+
+    __test__ = True
+
+    def test_generator_announcement_list_none_device(self):
+        """generator_announcement_list returns the None placeholder when the device menu is 'None'."""
+        result = plugin.Plugin.generator_announcement_list(values_dict={'announcementDeviceToRefresh': 'None'})
+        self.assertEqual(result, [('None', 'None')])
+
+    def _validate(self, type_id: str, values: dict) -> tuple:
+        with patch.object(sys.modules['indigo'], 'Dict', dict):
+            return plugin.Plugin.validate_action_config_ui(values, type_id, 0)
+
+    def test_validate_refresh_action_rejects_none(self):
+        """Save is refused, with both fields flagged, when device and announcement are 'None'."""
+        result = self._validate(
+            'refreshAnnouncementData', {'announcementDeviceToRefresh': 'None', 'announcementToRefresh': 'None'}
+        )
+        self.assertFalse(result[0])
+        self.assertIn('announcementDeviceToRefresh', result[2])
+        self.assertIn('announcementToRefresh', result[2])
+
+    def test_validate_speak_action_rejects_empty_item(self):
+        """Save is refused when a device is chosen but no item is (e.g., the device has no announcements)."""
+        result = self._validate('announcement_speak', {'announcementDeviceToRefresh': '123', 'announcementToSpeak': ''})
+        self.assertFalse(result[0])
+        self.assertIn('announcementToSpeak', result[2])
+        self.assertNotIn('announcementDeviceToRefresh', result[2])
+
+    def test_validate_refresh_action_accepts_selection(self):
+        """Save succeeds when both a device and an announcement are selected."""
+        result = self._validate(
+            'refreshAnnouncementData', {'announcementDeviceToRefresh': '123', 'announcementToRefresh': 'Dave'}
+        )
+        self.assertTrue(result[0])
+
+    def test_validate_other_action_passes(self):
+        """Actions without these menus are not validated."""
+        self.assertTrue(self._validate('refreshAllAnnouncements', {})[0])
+
+    def test_refresh_action_with_none_warns_and_does_nothing(self):
+        """A saved action set to 'None' logs a warning and does not read or write the announcements file."""
+        mock_self = MagicMock()
+        # MagicMock doesn't auto-create dunder attributes; set them so the not-called asserts work.
+        mock_self.__announcement_file_read__ = MagicMock()
+        mock_self.__announcement_file_write__ = MagicMock()
+        action = MagicMock()
+        action.props = {'announcementDeviceToRefresh': 'None', 'announcementToRefresh': 'None'}
+        plugin.Plugin.announcement_refresh_action(mock_self, action)
+        mock_self.logger.warning.assert_called_once()
+        mock_self.__announcement_file_read__.assert_not_called()
+        mock_self.__announcement_file_write__.assert_not_called()
+
+    def test_speak_action_with_none_warns(self):
+        """A saved speak action set to 'None' logs a warning instead of raising."""
+        mock_self = MagicMock()
+        action = MagicMock()
+        action.props = {'announcementDeviceToRefresh': 'None', 'announcementToSpeak': 'None'}
+        plugin.Plugin.announcement_speak_action(mock_self, action)
+        mock_self.logger.warning.assert_called_once()

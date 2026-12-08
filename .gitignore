@@ -28,3 +28,6 @@ tests/.env
 # Claude / Project
 CLAUDE.md
 .gitignore
+
+# Indigo pip installs (never commit)
+Announcements.indigoPlugin/Contents/Packages/
