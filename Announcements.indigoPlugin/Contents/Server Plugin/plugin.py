@@ -77,6 +77,22 @@ def _is_valid_announcement_name(name: str) -> bool:
 
 
 # =============================================================================
+def _state_id(name: str) -> str:
+    """Return the device state id for an announcement name.
+
+    Spaces become underscores, so two names that differ only by space vs. underscore ('Good Morning' and
+    'Good_Morning') share one state id. Duplicate-name checks compare these ids, not the raw names.
+
+    Args:
+        name (str): The announcement name.
+
+    Returns:
+        str: The state id.
+    """
+    return name.replace(' ', '_')
+
+
+# =============================================================================
 class Plugin(indigo.PluginBase):
     """Standard Indigo Plugin Class."""
 
@@ -278,7 +294,7 @@ class Plugin(indigo.PluginBase):
                     "state. Rename it to use only letters, numbers and spaces.", thing[1], dev.name
                 )
                 continue
-            thing_name         = thing[1].replace(' ', '_')
+            thing_name         = _state_id(thing[1])
             announcement_state = self.getDeviceStateDictForStringType(thing_name, thing_name, thing_name)
             default_states_list.append(announcement_state)
 
@@ -524,10 +540,18 @@ class Plugin(indigo.PluginBase):
             announcements = self.__announcement_file_read__()
 
             # Create a new announcement.
-            temp_dict                            = announcements[dev_id]
+            temp_dict = announcements[dev_id]
+
+            # Append " copy" until the new name's state id is unused, so duplicating twice can't create two states with
+            # one id.
+            used_state_ids = {_state_id(entry['Name']) for entry in temp_dict.values()}
+            new_name       = temp_dict[index]['Name'] + " copy"
+            while _state_id(new_name) in used_state_ids:
+                new_name += " copy"
+
             new_index                            = self.announcement_create_id(temp_dict)
             temp_dict[new_index]                 = {}
-            temp_dict[new_index]['Name']         = announcements[dev_id][index]['Name'] + " copy"
+            temp_dict[new_index]['Name']         = new_name
             temp_dict[new_index]['Announcement'] = announcements[dev_id][index]['Announcement']
             temp_dict[new_index]['Refresh']      = announcements[dev_id][index]['Refresh']
             temp_dict[new_index]['nextRefresh']  = announcements[dev_id][index]['nextRefresh']
@@ -657,7 +681,7 @@ class Plugin(indigo.PluginBase):
             # (spaces → underscores) to avoid reversing a lossy transform.
             announcement_dict = announcements[int(device_id)]
             for key in announcement_dict:
-                if announcement_dict[key]['Name'].replace(' ', '_') == announcement_name:
+                if _state_id(announcement_dict[key]['Name']) == announcement_name:
                     entry  = announcements[device_id][key]
                     result = self.__process_announcement__(entry['Announcement'])
                     dev.updateStateOnServer(announcement_name, value=result)
@@ -703,9 +727,10 @@ class Plugin(indigo.PluginBase):
             except KeyError:
                 temp_dict = {}
 
-            # Generate a list of announcement names in use for this device, excluding the entry being edited (if any).
-            edit_index              = int(values_dict['announcementIndex']) if values_dict['editFlag'] else None
-            announcement_name_list  = [temp_dict[key]['Name'] for key in temp_dict if key != edit_index]
+            # Collect the state ids in use on this device, excluding the entry being edited (if any). State ids, not raw
+            # names, are compared: 'Good Morning' and 'Good_Morning' would share one state.
+            edit_index     = int(values_dict['announcementIndex']) if values_dict['editFlag'] else None
+            used_state_ids = {_state_id(temp_dict[key]['Name']) for key in temp_dict if key != edit_index}
 
             # ============================ Validation Methods =============================
             # Strip leading and trailing whitespace if there is any.
@@ -720,8 +745,10 @@ class Plugin(indigo.PluginBase):
                     "An announcement name must start with a letter, may contain only letters (A-Z), numbers, spaces "
                     "and underscores, and cannot start with the letters 'xml'."
                 )
-            elif values_dict['editFlag'] and values_dict['announcementName'] in announcement_name_list:
-                error_msg_dict['announcementName'] = "An announcement with this name already exists."
+            elif values_dict['editFlag'] and _state_id(values_dict['announcementName']) in used_state_ids:
+                error_msg_dict['announcementName'] = (
+                    "An announcement with this name already exists (spaces and underscores count as the same)."
+                )
 
             # Announcement Text
             if values_dict['announcementText'].isspace() or values_dict['announcementText'] in ('', 'REQUIRED',):
@@ -750,7 +777,7 @@ class Plugin(indigo.PluginBase):
             # There are no validation errors, so let's continue.
 
             # If new announcement, create unique id, then save to dict.
-            if not values_dict['editFlag'] and values_dict['announcementName'] not in announcement_name_list:
+            if not values_dict['editFlag'] and _state_id(values_dict['announcementName']) not in used_state_ids:
                 index             = self.announcement_create_id(temp_dict=temp_dict)
                 temp_dict[index]  = {
                     'Name': values_dict['announcementName'],
@@ -769,7 +796,7 @@ class Plugin(indigo.PluginBase):
             # User has created a new announcement with a name already in use. Append " X" until unique.
             else:
                 unique_name = f"{values_dict['announcementName']} X"
-                while unique_name in announcement_name_list:
+                while _state_id(unique_name) in used_state_ids:
                     unique_name += " X"
                 index            = self.announcement_create_id(temp_dict=temp_dict)
                 temp_dict[index] = {
@@ -996,7 +1023,7 @@ class Plugin(indigo.PluginBase):
         # refreshed and written. nextRefresh is only advanced for an entry whose new value is written below.
         for key, entry in announcements[dev.id].items():
             try:
-                state_name = entry['Name'].replace(' ', '_')
+                state_name = _state_id(entry['Name'])
                 try:
                     update_time = parser.parse(entry.get('nextRefresh', '1970-01-01 00:00:00'))
                 except (ValueError, OverflowError):

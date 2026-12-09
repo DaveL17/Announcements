@@ -24,7 +24,10 @@
   Cancel, and `get_device_config_ui_values` returns a `(values, errors)` tuple as documented.
 - Adds a strict fake device for unit tests that rejects undeclared state keys and uses the real
   `updateStateOnServer` signature.
-- Removes pip artifacts (including a pip success marker) from `Contents/Packages` and ignores that folder in Git.
+- Fixes two announcement names that differ only by space vs. underscore (e.g., `Good Morning` and `Good_Morning`)
+  being accepted and sharing one device state. Duplicate-name checks now compare state ids, and duplicating an
+  announcement whose copy already exists appends ` copy` again instead of creating a second state with the same id.
+- Ignores `Contents/Packages` in Git so pip install artifacts can't be committed.
 
 ### v2025.2.9 [released]
 - Fixes lost updates to the announcements JSON file: wraps every read-modify-write sequence (save, delete,

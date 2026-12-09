@@ -659,6 +659,56 @@ class TestAnnouncementCRUD(APIBase):
         values_out, errors = self._run_save(values_dict)
         self.assertIn('announcementRefresh', errors)
 
+    def test_save_edit_rejects_name_sharing_a_state_id(self):
+        """Renaming to a name that differs from another only by space vs. underscore is refused."""
+        data = self._make_data()
+        data[self.DEV_ID][222] = {
+            "Name": "Other", "Announcement": "Hi", "Refresh": "15", "nextRefresh": "2025-01-01 00:00:00"
+        }
+        self.mock_self.__announcement_file_read__ = MagicMock(return_value=data)
+        self.mock_self.__announcement_file_write__ = MagicMock(return_value=True)
+        values_dict = {
+            'announcementName':    'My_Announcement',
+            'announcementText':    'Some text',
+            'announcementRefresh': '15',
+            'announcementIndex':   222,
+            'editFlag':            True,
+        }
+        _, errors = self._run_save(values_dict)
+        self.assertIn('announcementName', errors)
+        self.mock_self.__announcement_file_write__.assert_not_called()
+
+    def test_save_new_name_sharing_a_state_id_is_made_unique(self):
+        """A new announcement whose state id is taken gets ' X' appended, so the state ids stay distinct."""
+        data = self._make_data()
+        self.mock_self.__announcement_file_read__ = MagicMock(return_value=data)
+        self.mock_self.__announcement_file_write__ = MagicMock(return_value=True)
+        self.mock_self.announcement_create_id = MagicMock(return_value=999)
+        values_dict = {
+            'announcementName':    'My_Announcement',
+            'announcementText':    'Some text',
+            'announcementRefresh': '15',
+            'announcementIndex':   0,
+            'editFlag':            False,
+        }
+        self._run_save(values_dict)
+        written = self.mock_self.__announcement_file_write__.call_args[0][0]
+        self.assertEqual(written[self.DEV_ID][999]['Name'], 'My_Announcement X')
+
+    def test_duplicate_twice_gives_distinct_names(self):
+        """Duplicating an announcement whose copy already exists appends ' copy' again."""
+        data = self._make_data()
+        data[self.DEV_ID][222] = {
+            "Name": "My Announcement copy", "Announcement": "Hi", "Refresh": "15", "nextRefresh": "2025-01-01 00:00:00"
+        }
+        self.mock_self.__announcement_file_read__ = MagicMock(return_value=data)
+        self.mock_self.__announcement_file_write__ = MagicMock(return_value=True)
+        self.mock_self.announcement_create_id = MagicMock(return_value=999)
+        values_dict = {'announcementList': str(self.ANN_ID)}
+        plugin.Plugin.__announcement_duplicate__(self.mock_self, values_dict, '', self.DEV_ID)
+        written = self.mock_self.__announcement_file_write__.call_args[0][0]
+        self.assertEqual(written[self.DEV_ID][999]['Name'], 'My Announcement copy copy')
+
 
 
 class TestGeneratorList(APIBase):
